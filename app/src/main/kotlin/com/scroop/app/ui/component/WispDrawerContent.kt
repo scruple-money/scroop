@@ -39,6 +39,7 @@ import androidx.compose.material.icons.outlined.TrackChanges
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Email
 import androidx.compose.material.icons.outlined.FormatListBulleted
+import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.DarkMode
@@ -127,6 +128,7 @@ fun WispDrawerContent(
     onKeys: () -> Unit = {},
     onSocialGraph: () -> Unit = {},
     onSafety: () -> Unit = {},
+    onDataRecovery: () -> Unit = {},
     onPowSettings: () -> Unit = {},
     onCustomEmojis: () -> Unit = {},
     onPaymentTargets: () -> Unit = {},
@@ -626,6 +628,13 @@ fun WispDrawerContent(
                     label = { Text(stringResource(R.string.drawer_safety)) },
                     selected = false,
                     onClick = onSafety,
+                    modifier = Modifier.height(48.dp).padding(start = 36.dp, end = 12.dp)
+                )
+                NavigationDrawerItem(
+                    icon = { Icon(Icons.Outlined.History, contentDescription = null) },
+                    label = { Text(stringResource(R.string.lazarus_title)) },
+                    selected = false,
+                    onClick = onDataRecovery,
                     modifier = Modifier.height(48.dp).padding(start = 36.dp, end = 12.dp)
                 )
                 NavigationDrawerItem(

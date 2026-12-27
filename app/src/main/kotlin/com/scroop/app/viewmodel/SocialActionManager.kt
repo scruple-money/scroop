@@ -7,6 +7,7 @@ import com.scroop.app.nostr.Nip02
 import com.scroop.app.nostr.Nip13
 import com.scroop.app.nostr.Nip25
 import com.scroop.app.nostr.Nip30
+import com.scroop.app.nostr.MuteList
 import com.scroop.app.nostr.Nip51
 import com.scroop.app.nostr.NostrEvent
 import com.scroop.app.nostr.NostrSigner
@@ -217,7 +218,14 @@ class SocialActionManager(
     private fun publishMuteList() {
         val s = getSigner() ?: return
         scope.launch {
-            val privateJson = Nip51.buildMuteListContent(muteRepo.getBlockedPubkeys(), muteRepo.getMutedWords())
+            val privateJson = Nip51.buildMuteListContent(
+                MuteList(
+                    pubkeys = muteRepo.getBlockedPubkeys(),
+                    words = muteRepo.getMutedWords(),
+                    threads = muteRepo.getMutedThreads(),
+                    hashtags = muteRepo.getMutedHashtags()
+                )
+            )
             val encrypted = s.nip44Encrypt(privateJson, s.pubkeyHex)
             val event = s.signEvent(kind = Nip51.KIND_MUTE_LIST, content = encrypted, tags = emptyList())
             relayPool.sendToWriteRelays(ClientMessage.event(event))

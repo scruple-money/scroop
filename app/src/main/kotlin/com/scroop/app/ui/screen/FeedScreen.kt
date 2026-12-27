@@ -175,6 +175,7 @@ fun FeedScreen(
     onDrafts: () -> Unit = {},
     onSocialGraph: () -> Unit = {},
     onSafety: () -> Unit = {},
+    onDataRecovery: () -> Unit = {},
     onCustomEmojis: () -> Unit = {},
     onPaymentTargets: () -> Unit = {},
     onConsole: () -> Unit = {},
@@ -779,6 +780,10 @@ fun FeedScreen(
                 onSafety = {
                     scope.launch { drawerState.close() }
                     onSafety()
+                },
+                onDataRecovery = {
+                    scope.launch { drawerState.close() }
+                    onDataRecovery()
                 },
                 onCustomEmojis = {
                     scope.launch { drawerState.close() }

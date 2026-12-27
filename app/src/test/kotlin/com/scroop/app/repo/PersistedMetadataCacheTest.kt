@@ -57,6 +57,17 @@ class PersistedMetadataCacheTest {
     )
 
     @Test
+    fun timestampIsKnownWhilePendingAndFromDisk() = runBlocking {
+        val prefs = FakePrefs()
+        val cache = newCache(prefs)
+        assertNull(cache.timestamp("a"))
+        cache.update("a", "one", 10)
+        assertEquals(10L, cache.timestamp("a"))
+        cache.flush()
+        assertEquals(10L, newCache(prefs).timestamp("a"))
+    }
+
+    @Test
     fun flushCommitsDirtyRecordsToPrefs() = runBlocking {
         val prefs = FakePrefs()
         val cache = newCache(prefs)

@@ -25,6 +25,9 @@ class ContactRepository(private val context: Context, pubkeyHex: String? = null)
         loadFromPrefs()
     }
 
+    /** created_at of the follow list this copy was built from; 0 when none. */
+    fun lastUpdatedAt(): Long = lastUpdated
+
     fun updateFromEvent(event: NostrEvent) {
         if (event.kind != 3) return
         if (event.created_at <= lastUpdated) return

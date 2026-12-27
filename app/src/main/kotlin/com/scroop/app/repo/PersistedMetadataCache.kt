@@ -60,11 +60,16 @@ internal class PersistedMetadataCache<T>(
         }
     }
 
+    /** The timestamp the value for [key] was stored with, or null when there is none. */
+    fun timestamp(key: String): Long? = synchronized(lock) {
+        dirty[key]?.timestamp ?: cache[key]?.timestamp
+            ?: if (prefs.contains("$timestampPrefix$key")) prefs.getLong("$timestampPrefix$key", 0) else null
+    }
+
     /** Consult disk metadata even after LRU eviction; pending records take precedence over disk. */
     fun update(key: String, value: T, timestamp: Long): Boolean = synchronized(lock) {
         check(!closed) { "Metadata cache is closed" }
-        val existing = dirty[key]?.timestamp ?: cache[key]?.timestamp
-            ?: if (prefs.contains("$timestampPrefix$key")) prefs.getLong("$timestampPrefix$key", 0) else null
+        val existing = timestamp(key)
         if (existing != null && timestamp <= existing) return@synchronized false
         val record = Record(value, timestamp)
         cache[key] = record

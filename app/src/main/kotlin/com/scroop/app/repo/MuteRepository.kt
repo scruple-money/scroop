@@ -25,28 +25,27 @@ class MuteRepository(private val context: Context, pubkeyHex: String? = null) {
     private var blockedSet = HashSet<String>()
     private var wordSet = HashSet<String>()
     private var threadSet = HashSet<String>()
+
+    /** Hashtags on the list. The app mutes them as "#words", so these are only kept for republishing. */
+    private var hashtagSet = HashSet<String>()
     private var lastUpdated: Long = 0
 
     init {
         loadFromPrefs()
     }
 
+    /** created_at of the mute list this copy was built from; 0 when none. */
+    fun lastUpdatedAt(): Long = lastUpdated
+
     fun loadFromEvent(event: NostrEvent) {
         if (event.kind != Nip51.KIND_MUTE_LIST) return
         if (event.created_at <= lastUpdated) return
-        val muteList = Nip51.parseMuteList(event)
-        blockedSet = HashSet(muteList.pubkeys)
-        wordSet = HashSet(muteList.words)
-        _blockedPubkeys.value = blockedSet.toSet()
-        _mutedWords.value = wordSet.toSet()
-        lastUpdated = event.created_at
-        saveToPrefs()
+        applyMutes(event.created_at, Nip51.parseMuteList(event), MuteList())
     }
 
     suspend fun loadFromEvent(event: NostrEvent, signer: NostrSigner) {
         if (event.kind != Nip51.KIND_MUTE_LIST) return
         if (event.created_at <= lastUpdated) return
-        val publicMutes = Nip51.parseMuteList(event)
         val privateMutes = if (event.content.isNotBlank()) {
             try {
                 val decrypted = signer.nip44Decrypt(event.content, signer.pubkeyHex)
@@ -55,11 +54,26 @@ class MuteRepository(private val context: Context, pubkeyHex: String? = null) {
                 MuteList()
             }
         } else MuteList()
+        applyMutes(event.created_at, Nip51.parseMuteList(event), privateMutes)
+    }
+
+    /** Loads a list whose private items are already decrypted, so the signer isn't asked again. */
+    fun loadFromEvent(event: NostrEvent, privateTags: List<List<String>>) {
+        if (event.kind != Nip51.KIND_MUTE_LIST) return
+        if (event.created_at <= lastUpdated) return
+        applyMutes(event.created_at, Nip51.parseMuteList(event), Nip51.parseMuteTags(privateTags))
+    }
+
+    private fun applyMutes(createdAt: Long, publicMutes: MuteList, privateMutes: MuteList) {
         blockedSet = HashSet(publicMutes.pubkeys + privateMutes.pubkeys)
         wordSet = HashSet(publicMutes.words + privateMutes.words)
+        // Threads muted here before they were published with the list are only on this device.
+        threadSet = HashSet(threadSet + publicMutes.threads + privateMutes.threads)
+        hashtagSet = HashSet(publicMutes.hashtags + privateMutes.hashtags)
         _blockedPubkeys.value = blockedSet.toSet()
         _mutedWords.value = wordSet.toSet()
-        lastUpdated = event.created_at
+        _mutedThreads.value = threadSet.toSet()
+        lastUpdated = createdAt
         saveToPrefs()
     }
 
@@ -140,11 +154,16 @@ class MuteRepository(private val context: Context, pubkeyHex: String? = null) {
 
     fun getMutedWords(): Set<String> = wordSet.toSet()
 
+    fun getMutedThreads(): Set<String> = threadSet.toSet()
+
+    fun getMutedHashtags(): Set<String> = hashtagSet.toSet()
+
     fun clear(clearPersisted: Boolean = true) {
         // The sets go first, because observers of the flows look things up in them.
         blockedSet = HashSet()
         wordSet = HashSet()
         threadSet = HashSet()
+        hashtagSet = HashSet()
         _blockedPubkeys.value = emptySet()
         _mutedWords.value = emptySet()
         _mutedThreads.value = emptySet()
@@ -163,6 +182,7 @@ class MuteRepository(private val context: Context, pubkeyHex: String? = null) {
             .putStringSet("blocked_pubkeys", blockedSet.toSet())
             .putStringSet("muted_words", wordSet.toSet())
             .putStringSet("muted_threads", threadSet.toSet())
+            .putStringSet("muted_hashtags", hashtagSet.toSet())
             .putLong("mute_updated", lastUpdated)
             .apply()
     }
@@ -179,6 +199,7 @@ class MuteRepository(private val context: Context, pubkeyHex: String? = null) {
             wordSet = HashSet(words)
             _mutedWords.value = wordSet.toSet()
         }
+        prefs.getStringSet("muted_hashtags", null)?.let { hashtagSet = HashSet(it) }
         val threads = prefs.getStringSet("muted_threads", null)
         if (threads != null) {
             threadSet = HashSet(threads)

@@ -16,6 +16,10 @@ interface NostrSigner {
     suspend fun signEvent(kind: Int, content: String, tags: List<List<String>> = emptyList(), createdAt: Long = System.currentTimeMillis() / 1000): NostrEvent
     suspend fun nip44Encrypt(plaintext: String, peerPubkeyHex: String): String
     suspend fun nip44Decrypt(ciphertext: String, peerPubkeyHex: String): String
+
+    /** Only for reading lists other apps encrypted the old way. The app itself encrypts lists with NIP-44. */
+    suspend fun nip04Decrypt(ciphertext: String, peerPubkeyHex: String): String =
+        throw UnsupportedOperationException("nip04Decrypt is not supported by this signer")
 }
 
 /**
@@ -47,6 +51,9 @@ class LocalSigner(
         val convKey = Nip44.getConversationKey(privkey, peerPubkeyHex.hexToByteArray())
         return Nip44.decrypt(ciphertext, convKey)
     }
+
+    override suspend fun nip04Decrypt(ciphertext: String, peerPubkeyHex: String): String =
+        Nip04.decrypt(ciphertext, Nip04.computeSharedSecret(privkey, peerPubkeyHex.hexToByteArray()))
 }
 
 // --- NIP-55 Remote Signer (Content Resolver + Intent Fallback) ---
@@ -82,12 +89,17 @@ class RemoteSigner(
 
     override suspend fun nip44Encrypt(plaintext: String, peerPubkeyHex: String): String {
         return tryContentResolver("NIP44_ENCRYPT", plaintext, peerPubkeyHex)
-            ?: nip44ViaIntent("nip44_encrypt", plaintext, peerPubkeyHex)
+            ?: cryptViaIntent("nip44_encrypt", plaintext, peerPubkeyHex)
     }
 
     override suspend fun nip44Decrypt(ciphertext: String, peerPubkeyHex: String): String {
         return tryContentResolver("NIP44_DECRYPT", ciphertext, peerPubkeyHex)
-            ?: nip44ViaIntent("nip44_decrypt", ciphertext, peerPubkeyHex)
+            ?: cryptViaIntent("nip44_decrypt", ciphertext, peerPubkeyHex)
+    }
+
+    override suspend fun nip04Decrypt(ciphertext: String, peerPubkeyHex: String): String {
+        return tryContentResolver("NIP04_DECRYPT", ciphertext, peerPubkeyHex)
+            ?: cryptViaIntent("nip04_decrypt", ciphertext, peerPubkeyHex)
     }
 
     // --- ContentResolver (silent mode) ---
@@ -154,16 +166,16 @@ class RemoteSigner(
         }
     }
 
-    private suspend fun nip44ViaIntent(
+    private suspend fun cryptViaIntent(
         type: String,
         data: String,
         peerPubkeyHex: String
     ): String {
-        val crMethod = if (type == "nip44_encrypt") "NIP44_ENCRYPT" else "NIP44_DECRYPT"
+        val crMethod = type.uppercase(java.util.Locale.ROOT)
         val intent = buildSignerIntent("nostrsigner:$data", type) {
             putExtra("pubkey", peerPubkeyHex)
         }
-        android.util.Log.d("RemoteSigner", "nip44ViaIntent: type=$type")
+        android.util.Log.d("RemoteSigner", "cryptViaIntent: type=$type")
         // Retry ContentResolver under the mutex — a prior intent may have granted permission
         // since our initial CR attempt, avoiding a redundant Amber popup.
         val result = SignerIntentBridge.requestSignWithRetry(intent) {

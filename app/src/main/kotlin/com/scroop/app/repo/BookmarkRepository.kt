@@ -17,6 +17,9 @@ class BookmarkRepository(private val context: Context, pubkeyHex: String? = null
     private var idSet = HashSet<String>()
     private var coordinateSet = HashSet<String>()
     private var hashtagSet = HashSet<String>()
+
+    /** The list's encrypted private bookmarks, kept as they are so an edit here doesn't delete them. */
+    private var privateContent: String = ""
     private var lastUpdated: Long = 0
 
     init {
@@ -31,6 +34,7 @@ class BookmarkRepository(private val context: Context, pubkeyHex: String? = null
         coordinateSet = HashSet(bookmarkList.coordinates)
         hashtagSet = HashSet(bookmarkList.hashtags)
         _bookmarkedIds.value = idSet.toSet()
+        privateContent = event.content
         lastUpdated = event.created_at
         saveToPrefs()
     }
@@ -53,11 +57,18 @@ class BookmarkRepository(private val context: Context, pubkeyHex: String? = null
     fun getCoordinates(): Set<String> = coordinateSet.toSet()
     fun getHashtags(): Set<String> = hashtagSet.toSet()
 
+    /** The encrypted private bookmarks, to republish with the list. Blank when there are none. */
+    fun getPrivateContent(): String = privateContent
+
+    /** created_at of the bookmark list this copy was built from; 0 when none. */
+    fun lastUpdatedAt(): Long = lastUpdated
+
     fun clear() {
         _bookmarkedIds.value = emptySet()
         idSet = HashSet()
         coordinateSet = HashSet()
         hashtagSet = HashSet()
+        privateContent = ""
         lastUpdated = 0
     }
 
@@ -72,12 +83,14 @@ class BookmarkRepository(private val context: Context, pubkeyHex: String? = null
             .putStringSet("bookmark_ids", idSet.toSet())
             .putStringSet("bookmark_coords", coordinateSet.toSet())
             .putStringSet("bookmark_hashtags", hashtagSet.toSet())
+            .putString("bookmark_private", privateContent)
             .putLong("bookmark_updated", lastUpdated)
             .apply()
     }
 
     private fun loadFromPrefs() {
         lastUpdated = prefs.getLong("bookmark_updated", 0)
+        privateContent = prefs.getString("bookmark_private", null).orEmpty()
         val ids = prefs.getStringSet("bookmark_ids", null)
         if (ids != null) {
             idSet = HashSet(ids)

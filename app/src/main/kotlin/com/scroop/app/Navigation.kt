@@ -46,6 +46,8 @@ import com.scroop.app.nostr.LocalSigner
 import com.scroop.app.nostr.RemoteSigner
 import com.scroop.app.nostr.SignerIntentBridge
 import com.scroop.app.nostr.SignResult
+import com.scroop.app.lazarus.LazarusLocalStores
+import com.scroop.app.viewmodel.LazarusViewModel
 import com.scroop.app.repo.SigningMode
 import android.content.Context
 import androidx.compose.runtime.rememberCoroutineScope
@@ -71,6 +73,7 @@ import com.scroop.app.ui.screen.ProfileEditScreen
 import com.scroop.app.ui.screen.RelayScreen
 import com.scroop.app.ui.screen.ThreadScreen
 import com.scroop.app.ui.screen.NotificationsScreen
+import com.scroop.app.ui.screen.LazarusScreen
 import com.scroop.app.ui.screen.SafetyScreen
 import com.scroop.app.ui.screen.UserProfileScreen
 import com.scroop.app.ui.screen.ConsoleScreen
@@ -166,6 +169,7 @@ object Routes {
     const val BLOSSOM_SERVERS = "blossom_servers"
     const val WALLET = "wallet"
     const val SAFETY = "safety"
+    const val DATA_RECOVERY = "data_recovery"
     const val SEARCH = "search"
     const val CONSOLE = "console"
     const val KEYS = "keys"
@@ -1133,6 +1137,9 @@ fun WispNavHost(
                 },
                 onSafety = {
                     navController.navigate(Routes.SAFETY)
+                },
+                onDataRecovery = {
+                    navController.navigate(Routes.DATA_RECOVERY)
                 },
                 onSearch = {
                     navController.navigate(Routes.SEARCH) {
@@ -3103,6 +3110,36 @@ fun WispNavHost(
                 isNetworkReady = { feedViewModel.extendedNetworkRepo.isNetworkReady() },
                 onNavigateToSocialGraph = { navController.navigate(Routes.SOCIAL_GRAPH) },
                 onWotToggled = { feedViewModel.eventRepo.rebuildFeedFromCache() }
+            )
+        }
+
+        composable(Routes.DATA_RECOVERY) {
+            // Scoped to this destination, so its relay connections close when the screen is left.
+            val lazarusViewModel: LazarusViewModel = viewModel()
+            val recoveryPubkey = feedViewModel.getUserPubkey()
+            LaunchedEffect(recoveryPubkey, activeSigner, signingMode) {
+                lazarusViewModel.init(
+                    stores = LazarusLocalStores(
+                        contactRepo = feedViewModel.contactRepo,
+                        muteRepo = feedViewModel.muteRepo,
+                        bookmarkRepo = feedViewModel.bookmarkRepo,
+                        profileRepo = feedViewModel.profileRepo,
+                        relayListRepo = feedViewModel.relayListRepo,
+                        keyRepo = feedViewModel.keyRepo,
+                        eventRepo = feedViewModel.eventRepo,
+                        relayPool = feedViewModel.relayPool
+                    ),
+                    signer = activeSigner,
+                    // Anon mode signs with another key, which can't restore this account's lists.
+                    canSign = signingMode != null && signingMode != SigningMode.READ_ONLY &&
+                        activeSigner?.pubkeyHex == recoveryPubkey,
+                    activePubkey = { feedViewModel.getUserPubkey() }
+                )
+                lazarusViewModel.setAccount(recoveryPubkey)
+            }
+            LazarusScreen(
+                viewModel = lazarusViewModel,
+                onBack = { navController.popBackStack() }
             )
         }
 
