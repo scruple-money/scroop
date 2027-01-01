@@ -55,6 +55,7 @@ import com.scroop.app.ui.component.pastedNoteReference
 import com.scroop.app.ui.component.removalRange
 import com.scroop.app.ui.component.trackedLinks
 import com.scroop.app.ui.component.sanitizeAltText
+import com.scroop.app.ui.component.straightenQuotes
 import com.scroop.app.ui.component.toImetaEntry
 import com.scroop.app.ui.component.toVideoMeta
 import com.scroop.app.ui.util.GifToMp4Converter
@@ -629,7 +630,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         }
 
         mentionStartIndex = atIndex
-        val query = text.substring(atIndex + 1, cursor)
+        val query = straightenQuotes(text.substring(atIndex + 1, cursor))
         _mentionQuery.value = query
         mentionSearchRepo?.search(query, viewModelScope)
     }
