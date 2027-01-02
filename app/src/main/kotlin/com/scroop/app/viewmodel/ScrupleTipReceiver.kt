@@ -5,6 +5,7 @@ import android.util.Log
 import com.scroop.app.nostr.NipScrupleTips
 import com.scroop.app.nostr.NostrEvent
 import com.scroop.app.repo.scruple.ScrupleRepository
+import com.scroop.app.repo.scruple.SentNote
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -40,6 +41,7 @@ class ScrupleTipReceiver(
         private const val PREFS_BASE = "wisp_scruple_mainnet_claimed_"
         private const val KEY_CLAIMED = "claimed_notes"
         private const val KEY_CLAIMED_EVENTS = "claimed_events"
+        private const val NOTE_CHECK_INTERVAL_MS = 60_000L
     }
 
     private val appContext = context.applicationContext
@@ -94,6 +96,7 @@ class ScrupleTipReceiver(
     private val mutex = Mutex()
     private val inFlight = ConcurrentHashMap.newKeySet<String>()
     private val noteKeyLock = Any()
+    private val noteChecks = ConcurrentHashMap<String, Long>()
     private val inFlightNoteKeys = HashSet<String>()
 
     private fun tryAcquireNoteKeys(keys: List<String>): Boolean = synchronized(noteKeyLock) {
@@ -112,6 +115,7 @@ class ScrupleTipReceiver(
         _claimedEventIds.value = pubkeyHex?.let { readClaimedEvents(it) } ?: emptySet()
         _claimedNoteKeys.value = pubkeyHex?.let { readClaimed(it) } ?: emptySet()
         _spentNoteKeys.value = emptySet()
+        noteChecks.clear()
     }
 
     fun isClaimed(eventId: String): Boolean = eventId in _claimedEventIds.value
@@ -355,13 +359,37 @@ class ScrupleTipReceiver(
         } catch (e: Exception) {
             val msg = e.message ?: "Redeem failed"
             if (isAlreadySpentError(msg)) {
-                _spentNoteKeys.update { it + keys }
+                // Of several notes it isn't known which one was spent.
+                if (keys.size == 1) _spentNoteKeys.update { it + keys }
                 return NoteTokenRedeemResult.AlreadySpent
             }
             Log.w("ScrupleTips", "Note token redeem failed: $msg")
             return NoteTokenRedeemResult.Failed(msg)
         } finally {
             releaseNoteKeys(keys)
+        }
+    }
+
+    /** Ask the token's mint whether it was claimed, unless that is known, and update [spentNoteKeys]. */
+    suspend fun checkNoteToken(info: money.scruple.ecash.TokenInfo) {
+        val account = getUserPubkey()
+        val keys = NipScrupleTips.claimKeys(info.federationId.lowercase(), info)
+        if (keys.isEmpty() || keys.all { it in _claimedNoteKeys.value } || keys.any { it in _spentNoteKeys.value }) return
+        val now = System.currentTimeMillis()
+        noteChecks.values.removeAll { now - it >= NOTE_CHECK_INTERVAL_MS }
+        val check = keys.joinToString()
+        if (noteChecks.putIfAbsent(check, now) != null) return
+        var answered = false
+        try {
+            val spent = scrupleRepo.spentNotesOf(info) ?: return
+            answered = true
+            // Only the spent ones: anyone can put someone else's note in a token next to a spent one.
+            val spentNotes = info.notes.filter { SentNote(it.treeId, it.nullifierHex.trim().lowercase()) in spent }
+            val spentKeys = NipScrupleTips.claimKeys(info.federationId.lowercase(), info.copy(notes = spentNotes))
+            if (getUserPubkey() == account) _spentNoteKeys.update { it + spentKeys }
+        } finally {
+            // Not answered, or the reader scrolled on: ask again next time.
+            if (!answered) noteChecks.remove(check, now)
         }
     }
 

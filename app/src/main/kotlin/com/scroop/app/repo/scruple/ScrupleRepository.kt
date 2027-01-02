@@ -2,12 +2,14 @@ package com.scroop.app.repo.scruple
 
 import android.content.Context
 import android.util.Log
+import com.scroop.app.R
 import com.scroop.app.repo.scruple.ScrupleRepository.Companion.DEFAULT_FEDERATION_URL
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -194,8 +196,12 @@ class ScrupleRepository(
     /** Recorded wallet operations, newest first. */
     val transactions: StateFlow<List<ScrupleTx>> get() = history.entries
 
+    private val sentTokens = SentTokenStore(context)
+    private val spentNoteChecker = SpentNoteChecker()
+
     init {
         history.reload(pubkeyHex)
+        sentTokens.reload(pubkeyHex)
         updateWalletExists()
     }
 
@@ -236,6 +242,7 @@ class ScrupleRepository(
         if (_isConnected.value) return
         prefsName = pubkeyHex?.let { PREFS_BASE + it } ?: PREFS_BASE
         history.reload(pubkeyHex)
+        sentTokens.reload(pubkeyHex)
         updateWalletExists()
     }
 
@@ -267,7 +274,7 @@ class ScrupleRepository(
         val wName = walletName()
         reconcileOrphanedRestoreBackup(wName)
         try {
-            when (val result = ScrupleAndroidWallet.openOrCreate(context, NETWORK, wName)) {
+            when (val result = ScrupleAndroidWallet.openOrCreate(context, NETWORK, wName, autoRecover = false)) {
                 is OpenOrCreateResult.Created -> {
                     Log.i(TAG, "Created new Scruple wallet")
                     attach(result.wallet)
@@ -277,9 +284,14 @@ class ScrupleRepository(
                 is OpenOrCreateResult.Opened -> {
                     attach(result.wallet)
                     ensureDefaultFederation(result.wallet)
+                    if (result.wallet.state.value.hasPendingOperations) {
+                        recoverPendingLocked(result.wallet)
+                    }
                     null
                 }
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.e(TAG, "openOrCreate failed", e)
             _lastError.value = e.message ?: "Failed to open Scruple wallet"
@@ -506,7 +518,7 @@ class ScrupleRepository(
             .remove("published_profile_sig")
             .putBoolean("seed_backup_acked", true)
             .apply()
-        history.clear()
+        history.clear(keepUnclaimedTokens = true)
 
         attach(committedWallet)
         _snapshot.value = committedSnap
@@ -579,9 +591,140 @@ class ScrupleRepository(
     /** Send a bearer `scashA...` token worth [amount] (recipient claims with no key setup). */
     suspend fun send(amount: Grains, memo: String = "", federationId: String? = null): SendReceipt = withWalletLock {
         val receipt = requireWallet().send(amount, memo, federationId)
-        history.record(ScrupleTxKind.SENT, amount.value, memo, federationId)
+        recordSent(ScrupleTxKind.SENT, amount, receipt, memo, federationId)
         receipt
     }
+
+    /** Record a sent token or tip so that it can be followed until it is claimed. */
+    private fun recordSent(
+        kind: ScrupleTxKind,
+        amount: Grains,
+        receipt: SendReceipt,
+        memo: String = "",
+        federationId: String? = null,
+        nostrRecipient: String? = null,
+    ) {
+        val id = "${System.nanoTime()}-${kind.name.lowercase()}"
+        val info = inspectToken(receipt.token)
+        // A tip is locked to its recipient, so there is nothing to copy again or take back.
+        val saved = kind != ScrupleTxKind.SENT || try {
+            sentTokens.save(id, receipt.token)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to save the sent token", e)
+            false
+        }
+        history.record(
+            kind = kind,
+            amountGrains = amount.value,
+            memo = memo,
+            federationId = federationId ?: info?.federationId,
+            counterpartyPubkey = nostrRecipient,
+            id = id,
+            sentNotes = if (saved) info?.sentNotes().orEmpty() else emptyList(),
+        )
+    }
+
+    /** The token sent in history entry [id], while it is unclaimed. */
+    suspend fun sentToken(id: String): String? = withContext(ioDispatcher) {
+        try {
+            sentTokens.get(id)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to read the sent token", e)
+            null
+        }
+    }
+
+    /**
+     * Put an unclaimed token back in this wallet. The mint takes its usual fee. Once started it runs
+     * to the end, even if the screen that asked for it is closed.
+     */
+    suspend fun takeBackSentToken(id: String): ReceiveReceipt = mirrorScope.async {
+        withWalletLock {
+            val token = sentToken(id) ?: throw IllegalStateException(context.getString(R.string.scruple_token_missing))
+            receiveLocked(token, historyMemo = context.getString(R.string.scruple_token_taken_back))
+        }
+    }.await()
+
+    /** Ask the mints which sent tokens and tips have been claimed. */
+    suspend fun refreshSentTokens() {
+        val waiting = transactions.value.filter { it.tokenState == SentTokenState.UNCLAIMED }
+        for ((federationId, sent) in waiting.groupBy { it.federationId }) {
+            val spent = spentNotes(federationId ?: continue, sent.flatMap { it.sentNotes }) ?: continue
+            if (spent.isEmpty()) continue
+            // Waits for any receive to finish, which may be what spent them.
+            withWalletLock { settleSpentTokens(spent) }
+        }
+    }
+
+    /** Record who spent the sent tokens that hold any of [spent]. Call with the wallet locked. */
+    private suspend fun settleSpentTokens(spent: Set<SentNote>) {
+        val w = wallet ?: return
+        for (tx in history.unclaimedWith(spent)) {
+            val notes = tx.sentNotes.toSet()
+            try {
+                val token = sentTokens.get(tx.id)
+                val swapPending = token != null && w.isReceiving(token)
+                val state = spentTokenState(swapPending)
+                if (state != null) {
+                    settleSentTokens(notes, state)
+                } else if (token != null) {
+                    // The mint gives the same answer to the same request, so this brings the money in
+                    // if it was us. It says no if it wasn't.
+                    receiveLocked(token, historyMemo = context.getString(R.string.scruple_token_taken_back))
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (isAlreadySpent(e)) settleSentTokens(notes, SentTokenState.CLAIMED)
+                else Log.w(TAG, "Couldn't tell who claimed a sent token: ${e.message}")
+            }
+        }
+    }
+
+    /** Whether the SDK has a swap of [token] that hasn't finished. */
+    private fun ScrupleWallet.isReceiving(token: String): Boolean {
+        val trimmed = token.trim()
+        return state.value.pendingReceives.any { it.token.trim() == trimmed }
+    }
+
+    /** The notes of a token that have already been claimed, or null if its mint isn't joined or can't say. */
+    suspend fun spentNotesOf(info: money.scruple.ecash.TokenInfo): Set<SentNote>? =
+        spentNotes(info.federationId, info.sentNotes().ifEmpty { return null })
+
+    /**
+     * The ones of [notes] that are spent, or null if unknown. Only a joined mint is asked: a token's
+     * own address could be anything, and reading a post shouldn't contact it.
+     */
+    private suspend fun spentNotes(federationId: String, notes: List<SentNote>): Set<SentNote>? {
+        val federation = (wallet?.state?.value ?: _snapshot.value)?.federations
+            ?.firstOrNull { it.federationId.equals(federationId, ignoreCase = true) } ?: return null
+        // One normalized address per guardian, so that none of them is counted twice.
+        val guardians = federation.info.guardians.distinctBy { it.guardianId }
+            .map { it.url.trim().trimEnd('/') }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .ifEmpty {
+                federation.guardianUrls.map { it.trim().trimEnd('/') }.filter { it.isNotBlank() }.distinct()
+            }
+        return withContext(ioDispatcher) {
+            try {
+                spentNoteChecker.spent(guardians, federation.info.threshold, notes)
+            } catch (e: java.io.IOException) {
+                Log.w(TAG, "Couldn't check for claimed tokens: ${e.message}")
+                null
+            }
+        }
+    }
+
+    private suspend fun settleSentTokens(spent: Set<SentNote>, state: SentTokenState) =
+        withContext(kotlinx.coroutines.NonCancellable + ioDispatcher) {
+            val settled = history.settleSentTokens(spent, state)
+            try {
+                sentTokens.remove(settled)
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to remove settled tokens", e)
+            }
+        }
 
     /** Lock [amount] to a recipient SQIsign pubkey — the payment half of a Scruple Tip. */
     suspend fun sendP2pk(
@@ -591,11 +734,12 @@ class ScrupleRepository(
         nostrRecipient: String? = null
     ): SendReceipt = withWalletLock {
         val receipt = requireWallet().sendP2pk(amount, receiverPubkeyHex, federationId = federationId)
-        history.record(
+        recordSent(
             ScrupleTxKind.TIP_SENT,
-            amount.value,
+            amount,
+            receipt,
             federationId = federationId,
-            counterpartyPubkey = nostrRecipient
+            nostrRecipient = nostrRecipient
         )
         receipt
     }
@@ -619,11 +763,12 @@ class ScrupleRepository(
             saltHex = saltHex,
             federationId = federationId
         )
-        history.record(
+        recordSent(
             ScrupleTxKind.TIP_SENT,
-            amount.value,
+            amount,
+            receipt,
             federationId = federationId,
-            counterpartyPubkey = nostrRecipient
+            nostrRecipient = nostrRecipient
         )
         receipt
     }
@@ -637,11 +782,26 @@ class ScrupleRepository(
         historyMemo: String = "",
         timestampSec: Long = System.currentTimeMillis() / 1000,
     ): ReceiveReceipt =
-        withWalletLock {
-            Log.i(TAG, "receive: token prefix=${token.take(12)}… len=${token.length} tip=$isTip")
-            try {
-                val receipt = requireWallet().receive(token)
-                Log.i(TAG, "receive ok: ${receipt.note.amount.value} grains (fed=${receipt.note.federationId.take(12)})")
+        withWalletLock { receiveLocked(token, isTip, tipperPubkey, historyId, historyMemo, timestampSec) }
+
+    /** [receive] for a caller that already holds the wallet lock. */
+    private suspend fun receiveLocked(
+        token: String,
+        isTip: Boolean = false,
+        tipperPubkey: String? = null,
+        historyId: String? = null,
+        historyMemo: String = "",
+        timestampSec: Long = System.currentTimeMillis() / 1000,
+    ): ReceiveReceipt {
+        Log.i(TAG, "receive: token prefix=${token.take(12)}… len=${token.length} tip=$isTip")
+        val w = requireWallet()
+        // One of our own tokens, that nobody else has claimed yet as far as we know.
+        val ownNotes = inspectToken(token)?.sentNotes().orEmpty().toSet()
+        val own = history.unclaimedWith(ownNotes).map { it.id }
+        try {
+            val receipt = w.receive(token)
+            Log.i(TAG, "receive ok: ${receipt.note.amount.value} grains (fed=${receipt.note.federationId.take(12)})")
+            withContext(kotlinx.coroutines.NonCancellable) {
                 history.record(
                     kind = if (isTip) ScrupleTxKind.TIP_RECEIVED else ScrupleTxKind.RECEIVED,
                     amountGrains = receipt.note.amount.value,
@@ -651,12 +811,24 @@ class ScrupleRepository(
                     id = historyId,
                     timestampSec = timestampSec,
                 )
-                receipt
-            } catch (e: Exception) {
-                Log.e(TAG, "receive failed", e)
-                throw e
+                if (own.isNotEmpty()) settleSentTokens(ownNotes, SentTokenState.TAKEN_BACK)
             }
+            return receipt
+        } catch (e: Exception) {
+            if (e !is kotlinx.coroutines.CancellationException) {
+                Log.e(TAG, "receive failed", e)
+            }
+            withContext(kotlinx.coroutines.NonCancellable) {
+                if (own.isNotEmpty() && isAlreadySpent(e)) {
+                    // The mint returns 200 OK on an idempotent retry of our own swap, so 409/4002
+                    // means someone else claimed this token first.
+                    settleSentTokens(ownNotes, SentTokenState.CLAIMED)
+                }
+                runCatching { w.refresh() }.onSuccess { _snapshot.value = it }
+            }
+            throw e
         }
+    }
 
     suspend fun requestMintQuote(amount: Grains, federationId: String? = null): MintQuote = withWalletLock {
         val w = requireWallet()
@@ -776,62 +948,92 @@ class ScrupleRepository(
      */
     suspend fun recoverPending(): RecoverySummary? = withWalletLock {
         val w = wallet ?: return@withWalletLock null
+        recoverPendingLocked(w)
+    }
+
+    /** [recoverPending] for a caller that already holds the wallet lock. */
+    private suspend fun recoverPendingLocked(w: ScrupleWallet): RecoverySummary? {
+        if (closing.isClosing) return null
         _isCheckingPending.value = true
         try {
-            val beforeSnap = w.state.value
+            val initialSnap = w.refresh()
+            _snapshot.value = initialSnap
+
+            // Resolve pending receives for our own sent tokens individually before bulk recovery
+            // so each token gets an exact 1-to-1 outcome (exact amount after any fee/tree change
+            // on 200 OK, immediate CLAIMED on 409/4002) without misattributing unrelated notes.
+            val takenBackMemo = context.getString(R.string.scruple_token_taken_back)
+            recoverOwnPendingReceives(
+                pendingTokens = initialSnap.pendingReceives.map { it.token },
+                isOwnUnclaimedToken = { token ->
+                    val notes = inspectToken(token)?.sentNotes().orEmpty().toSet()
+                    notes.isNotEmpty() && history.unclaimedWith(notes).isNotEmpty()
+                },
+                receive = { token -> receiveLocked(token, historyMemo = takenBackMemo) },
+                onFailure = { _, e ->
+                    Log.w(TAG, "Pending take-back recovery deferred: ${e.message}")
+                },
+            )
+
+            val beforeSnap = w.refresh()
+            _snapshot.value = beforeSnap
             val beforeNoteIds = beforeSnap.notes.map { it.id }.toSet()
             val beforeQuotesById = beforeSnap.pendingMints.associateBy { it.quoteId }
             val beforeUnspent = beforeSnap.totalUnspent.value
 
             val summary = w.recoverPending()
-            val afterSnap = w.state.value
-            _snapshot.value = afterSnap
+            withContext(kotlinx.coroutines.NonCancellable) {
+                val afterSnap = w.state.value
+                _snapshot.value = afterSnap
 
-            if (summary.errors.isNotEmpty()) {
-                Log.w(TAG, "recoverPending errors: ${summary.errors.joinToString("; ")}")
-            }
-            blockedMintQuoteTracker.reconcileRecovery(
-                recoveryErrors = summary.errors,
-                recoveredMints = summary.recoveredMints,
-                afterPendingMints = afterSnap.pendingMints,
-            )
-            if (summary.totalRecoveredCount > 0) {
-                Log.i(
-                    TAG,
-                    "Recovered ${summary.totalRecoveredCount} pending ops " +
-                        "(mints=${summary.recoveredMints.size}, sends=${summary.recoveredSends.size}, " +
-                        "receives=${summary.recoveredReceives.size}, melts=${summary.recoveredMelts.size})"
+                if (summary.errors.isNotEmpty()) {
+                    Log.w(TAG, "recoverPending errors: ${summary.errors.joinToString("; ")}")
+                }
+                blockedMintQuoteTracker.reconcileRecovery(
+                    recoveryErrors = summary.errors,
+                    recoveredMints = summary.recoveredMints,
+                    afterPendingMints = afterSnap.pendingMints,
                 )
-            }
-
-            val unrecordedMints = summary.recoveredMints.filter { mintedRecorded.add(it) }
-            if (unrecordedMints.isNotEmpty()) {
-                val hadOtherRecoveries = summary.recoveredSends.isNotEmpty() ||
-                    summary.recoveredReceives.isNotEmpty() ||
-                    summary.recoveredMelts.isNotEmpty()
-                val deposits = extractRecoveredDeposits(
-                    recoveredQuoteIds = unrecordedMints,
-                    hadOtherRecoveries = hadOtherRecoveries,
-                    beforeNoteIds = beforeNoteIds,
-                    afterNotes = afterSnap.notes,
-                    beforeQuotesById = beforeQuotesById,
-                    fallbackDeltaGrains = (afterSnap.totalUnspent.value - beforeUnspent).coerceAtLeast(0L),
-                )
-                for (deposit in deposits) {
-                    history.record(
-                        ScrupleTxKind.DEPOSIT,
-                        deposit.amountGrains,
-                        "L1 deposit",
-                        deposit.federationId,
+                if (summary.totalRecoveredCount > 0) {
+                    Log.i(
+                        TAG,
+                        "Recovered ${summary.totalRecoveredCount} pending ops " +
+                            "(mints=${summary.recoveredMints.size}, sends=${summary.recoveredSends.size}, " +
+                            "receives=${summary.recoveredReceives.size}, melts=${summary.recoveredMelts.size})"
                     )
-                    _depositClaimed.tryEmit(deposit)
+                }
+
+                val unrecordedMints = summary.recoveredMints.filter { mintedRecorded.add(it) }
+                if (unrecordedMints.isNotEmpty()) {
+                    val hadOtherRecoveries = summary.recoveredSends.isNotEmpty() ||
+                        summary.recoveredReceives.isNotEmpty() ||
+                        summary.recoveredMelts.isNotEmpty()
+                    val deposits = extractRecoveredDeposits(
+                        recoveredQuoteIds = unrecordedMints,
+                        hadOtherRecoveries = hadOtherRecoveries,
+                        beforeNoteIds = beforeNoteIds,
+                        afterNotes = afterSnap.notes,
+                        beforeQuotesById = beforeQuotesById,
+                        fallbackDeltaGrains = (afterSnap.totalUnspent.value - beforeUnspent).coerceAtLeast(0L),
+                    )
+                    for (deposit in deposits) {
+                        history.record(
+                            ScrupleTxKind.DEPOSIT,
+                            deposit.amountGrains,
+                            "L1 deposit",
+                            deposit.federationId,
+                        )
+                        _depositClaimed.tryEmit(deposit)
+                    }
                 }
             }
 
-            summary
+            return summary
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.w(TAG, "recoverPending failed: ${e.message}")
-            null
+            return null
         } finally {
             _isCheckingPending.value = false
         }
@@ -899,6 +1101,7 @@ class ScrupleRepository(
         runCatching { backupDir.deleteRecursively() }.onFailure { Log.e(TAG, "Failed to delete restore backup dir", it) }
         prefs.edit().clear().apply()
         history.clear()
+        runCatching { sentTokens.clear() }.onFailure { Log.e(TAG, "Failed to clear sent tokens", it) }
     }
 
     /** Disconnect serialized with [operationGate] so an in-flight restore cannot race and re-attach. */
@@ -1109,6 +1312,13 @@ class ScrupleRepository(
         }
     }
 }
+
+/** Whether the mint refused a token because it was claimed before. */
+internal fun isAlreadySpent(e: Throwable): Boolean =
+    e is money.scruple.ecash.ScrupleError.ApiError && e.code == NULLIFIER_ALREADY_SPENT
+
+/** The SIP-0002 gateway's error code for it. */
+private const val NULLIFIER_ALREADY_SPENT = 4002
 
 /**
  * Serializes Scruple SDK operations on a non-immediate dispatcher ([Dispatchers.IO]).
