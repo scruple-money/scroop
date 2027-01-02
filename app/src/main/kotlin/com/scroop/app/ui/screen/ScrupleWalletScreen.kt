@@ -115,6 +115,8 @@ import com.scroop.app.repo.scruple.TipRestoreProgress
 import com.scroop.app.repo.scruple.formatTipRestoreProgress
 import com.scroop.app.repo.scruple.ScrupleTx
 import com.scroop.app.repo.scruple.ScrupleTxKind
+import com.scroop.app.repo.scruple.computeWithdrawPlan
+import com.scroop.app.repo.scruple.defaultWithdrawFederationId
 import com.scroop.app.repo.scruple.formatGrains
 import com.scroop.app.repo.scruple.formatMintErrorForUser
 import com.scroop.app.repo.scruple.formatRestoreSummaryMessage
@@ -123,6 +125,7 @@ import com.scroop.app.repo.scruple.isPendingForUi
 import com.scroop.app.repo.scruple.joinResultMessage
 import com.scroop.app.repo.scruple.normalizeGuardianUrl
 import com.scroop.app.repo.scruple.normalizeMnemonicWords
+import com.scroop.app.repo.scruple.withdrawAmountError
 import com.scroop.app.ui.component.EmojiLibrarySheet
 import com.scroop.app.ui.component.NsecPasteGuard
 import com.scroop.app.ui.component.ScrupleGreen
@@ -2213,15 +2216,52 @@ private fun ScrupleDepositContent(repo: ScrupleRepository) {
 @Composable
 private fun ScrupleWithdrawContent(repo: ScrupleRepository) {
     val scope = rememberCoroutineScope()
+    val snapshot by repo.snapshot.collectAsState()
+    val federations = snapshot?.federations.orEmpty()
+
+    var chosenFederationId by rememberSaveable { mutableStateOf<String?>(null) }
+    val selectedFederationId = remember(snapshot, chosenFederationId) {
+        chosenFederationId?.takeIf { id ->
+            federations.any { it.federationId.equals(id, ignoreCase = true) }
+        } ?: defaultWithdrawFederationId(snapshot)
+    }
+    val plan = remember(snapshot, selectedFederationId) {
+        val snap = snapshot ?: return@remember null
+        val fedId = selectedFederationId ?: return@remember null
+        computeWithdrawPlan(snap, fedId)
+    }
 
     var address by rememberSaveable { mutableStateOf("") }
     var amountText by rememberSaveable { mutableStateOf("") }
+    var maxSelected by rememberSaveable { mutableStateOf(false) }
+    var statusText by remember { mutableStateOf<String?>(null) }
     var result by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
 
+    LaunchedEffect(selectedFederationId) {
+        val fedId = selectedFederationId ?: return@LaunchedEffect
+        repo.syncFederationBestEffort(fedId)
+    }
+
+    // Keep the displayed amount aligned with the live max while Max is selected and idle
+    // (for example, if live fee sync or an incoming tip updates the balance before Withdraw is tapped).
+    LaunchedEffect(maxSelected, plan?.maxPayoutGrains, plan?.canWithdraw, busy) {
+        if (maxSelected && !busy) {
+            val max = plan?.takeIf { it.canWithdraw }?.maxPayoutGrains
+            if (max != null) {
+                amountText = max.toString()
+            } else {
+                amountText = ""
+                maxSelected = false
+            }
+        }
+    }
+
     val amountGrains = amountText.toLongOrNull()
+    val amountError = remember(amountGrains, plan) { withdrawAmountError(amountGrains, plan) }
     val addressOk = address.isNotBlank() && repo.isValidL1Address(address)
+    val isMaxAmount = plan != null && plan.canWithdraw && amountGrains == plan.maxPayoutGrains
 
     Spacer(Modifier.height(16.dp))
     Text(
@@ -2229,23 +2269,155 @@ private fun ScrupleWithdrawContent(repo: ScrupleRepository) {
         style = MaterialTheme.typography.bodyMedium,
         color = MaterialTheme.colorScheme.onSurfaceVariant
     )
+    if (federations.size > 1) {
+        Spacer(Modifier.height(14.dp))
+        Text(
+            "Federation",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(Modifier.height(6.dp))
+        federations.forEach { fed ->
+            val selected = fed.federationId.equals(selectedFederationId, ignoreCase = true)
+            val fedBalance = snapshot?.balanceFor(fed.federationId)?.unspent?.value ?: 0L
+            val label = guardianHosts(fed.guardianUrls).firstOrNull()
+                ?: (fed.federationId.take(12) + "…")
+            Surface(
+                onClick = {
+                    if (!busy && !selected) {
+                        chosenFederationId = fed.federationId
+                        amountText = ""
+                        maxSelected = false
+                        error = null
+                        result = null
+                    }
+                },
+                shape = RoundedCornerShape(12.dp),
+                color = if (selected) WheatGold.copy(alpha = 0.18f)
+                else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 3.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        label,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        formatGrains(fedBalance),
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (selected) WheatGoldDark else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+    }
     Spacer(Modifier.height(16.dp))
     OutlinedTextField(
         value = address,
-        onValueChange = { address = it.trim() },
+        onValueChange = {
+            address = it.trim()
+            error = null
+        },
         label = { Text("L1 address") },
         singleLine = true,
+        enabled = !busy,
         isError = address.isNotBlank() && !addressOk,
         modifier = Modifier.fillMaxWidth()
     )
     Spacer(Modifier.height(8.dp))
     OutlinedTextField(
         value = amountText,
-        onValueChange = { amountText = it.filter { c -> c.isDigit() } },
+        onValueChange = {
+            amountText = it.filter { c -> c.isDigit() }
+            maxSelected = false
+            error = null
+        },
         label = { Text("Amount (grains)") },
         singleLine = true,
+        enabled = !busy,
+        isError = amountError != null,
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+        trailingIcon = {
+            val canUseMax = !busy && plan?.canWithdraw == true
+            TextButton(
+                onClick = {
+                    val max = plan?.takeIf { it.canWithdraw }?.maxPayoutGrains ?: return@TextButton
+                    amountText = max.toString()
+                    maxSelected = true
+                    error = null
+                    result = null
+                },
+                enabled = canUseMax
+            ) {
+                Text(
+                    stringResource(R.string.scruple_withdraw_max),
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (canUseMax) WheatGoldDark
+                    else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+                )
+            }
+        },
         modifier = Modifier.fillMaxWidth()
     )
+    if (plan != null) {
+        Spacer(Modifier.height(6.dp))
+        Text(
+            "Available: ${formatGrains(plan.availableGrains)} · Fee: ${formatGrains(plan.meltFeeReserveGrains)}",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        when {
+            amountError != null -> {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    amountError,
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+            !plan.canWithdraw -> {
+                Spacer(Modifier.height(4.dp))
+                val note = when {
+                    plan.availableGrains == 0L -> "No spendable eCash to withdraw."
+                    plan.availableGrains < plan.minBalanceToWithdrawGrains ->
+                        "Need at least ${formatGrains(plan.minBalanceToWithdrawGrains)} to withdraw " +
+                            "(${formatGrains(plan.minMeltGrains)} minimum + ${formatGrains(plan.meltFeeReserveGrains)} fee)."
+                    else ->
+                        "Balance after fees is below the ${formatGrains(plan.minMeltGrains)} minimum withdrawal."
+                }
+                Text(
+                    note,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            isMaxAmount -> {
+                Spacer(Modifier.height(4.dp))
+                val note = when {
+                    plan.cappedByMaxMelt ->
+                        "Capped at the mint's ${formatGrains(plan.maxMeltGrains)} single-withdrawal limit."
+                    plan.needsConsolidation && plan.consolidationFeeGrains > 0L ->
+                        "Withdraws your entire balance (includes ${formatGrains(plan.consolidationFeeGrains)} to combine notes)."
+                    else ->
+                        "Withdraws your entire balance after the ${formatGrains(plan.meltFeeReserveGrains)} network fee."
+                }
+                Text(
+                    note,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
     if (error != null) {
         Spacer(Modifier.height(8.dp))
         Text(error.orEmpty(), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
@@ -2254,22 +2426,39 @@ private fun ScrupleWithdrawContent(repo: ScrupleRepository) {
     Button(
         onClick = {
             val amount = amountGrains ?: return@Button
+            val fedId = selectedFederationId ?: return@Button
             busy = true
+            statusText = null
             error = null
             result = null
             scope.launch {
                 try {
-                    val submission = repo.melt(address, Grains(amount))
-                    result = "Withdrawn ${formatGrains(submission.meltAmount.value)} " +
+                    val submission = repo.melt(
+                        address = address,
+                        amount = Grains(amount),
+                        federationId = fedId,
+                        onStatus = { msg -> scope.launch { if (busy) statusText = msg } }
+                    )
+                    result = "Withdrawn ${formatGrains(submission.quote.amount.value)} " +
                         "(fee ${formatGrains(submission.feeReserve.value)})"
+                    amountText = ""
+                    maxSelected = false
                     repo.refresh()
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     error = e.message ?: "Withdraw failed"
+                    maxSelected = false
                 }
+                statusText = null
                 busy = false
             }
         },
-        enabled = !busy && (amountGrains ?: 0L) > 0L && addressOk,
+        enabled = !busy &&
+            (amountGrains ?: 0L) > 0L &&
+            amountError == null &&
+            addressOk &&
+            selectedFederationId != null,
         modifier = Modifier
             .fillMaxWidth()
             .height(50.dp),
@@ -2279,8 +2468,16 @@ private fun ScrupleWithdrawContent(repo: ScrupleRepository) {
             contentColor = Color.Black
         )
     ) {
-        if (busy) CircularProgressIndicator(modifier = Modifier.size(20.dp), color = Color.Black)
-        else Text("Withdraw", fontWeight = FontWeight.SemiBold)
+        if (busy) {
+            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = Color.Black)
+            val status = statusText
+            if (!status.isNullOrBlank()) {
+                Spacer(Modifier.width(10.dp))
+                Text(status, fontWeight = FontWeight.SemiBold)
+            }
+        } else {
+            Text("Withdraw", fontWeight = FontWeight.SemiBold)
+        }
     }
     if (result != null) {
         Spacer(Modifier.height(8.dp))
