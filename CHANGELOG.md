@@ -2,6 +2,22 @@
 
 All notable changes to Scroop are documented here.
 
+## [0.2.2] — 2027-01-01
+
+- Add GIF picker in the composer backed by gifs.nostr.build.
+- Add direct lookup for pasted profiles, notes, articles, NIP-05 addresses and `nostr:`/web links in search.
+- Offer to remove tracking parameters from links in posts and replies.
+- Curl quotes and apostrophes as you type in the composer and quick replies.
+- Hide Scruple eCash in emoji and claim hidden tokens from posts.
+- Show whether sent eCash was claimed and allow taking it back; reconcile pending take-back receives.
+- Reply to NIP-22 comments with comments, preserving the root scope.
+- Fix a crash when leaving the login screen by closing connections off the main thread.
+- Fix link previews for sites with large page heads such as YouTube.
+- Keep the previous Spark recovery phrase when creating or restoring a wallet, and verify Lightning invoice amounts for zaps, Lightning addresses and CLINK offers.
+- Keep saved accounts when leaving sign-up and preserve private bookmarks and mutes written by other apps.
+- Remove location metadata from photo and video uploads.
+- Fix Scruple tip history ordering and GIF picker loading, paging and image sizing.
+
 ## [0.2.1] — 2026-12-29
 
 - Add 24-word Scruple eCash wallet restore with balance and history recovery, SeedQR import/export, and optional encrypted seed backup on Nostr relays.
