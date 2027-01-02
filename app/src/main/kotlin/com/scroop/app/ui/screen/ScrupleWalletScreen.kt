@@ -382,7 +382,7 @@ fun ScrupleWalletScreen(
             switcherBar()
             ScrupleHomeHeader(
                 onRefresh = {
-                    scope.launch { repo.refresh() }
+                    scope.launch { repo.sync() }
                     scope.launch { repo.refreshSentTokens() }
                     repo.triggerPendingCheck(force = true)
                 },
@@ -792,7 +792,7 @@ private fun ScrupleHomeContent(
     onSentToken: (String) -> Unit
 ) {
     LaunchedEffect(Unit) {
-        repo.refresh()
+        repo.sync()
         repo.triggerPendingCheck()
     }
 

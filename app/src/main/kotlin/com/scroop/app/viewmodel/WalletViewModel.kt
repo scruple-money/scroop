@@ -1957,7 +1957,7 @@ class WalletViewModel(
             return
         }
         if (repo.isConnected.value) {
-            accountScope.launch { repo.refresh() }
+            repo.triggerSync()
             repo.triggerPendingCheck()
             _scrupleWalletState.value = WalletState.ConnectedScruple(repo.balance?.value ?: 0L)
         } else if (repo.hasWallet()) {

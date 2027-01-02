@@ -139,6 +139,8 @@ class ScrupleRepository(
     private val operationGate = ScrupleOperationGate(ioDispatcher)
     private val mirrorScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var snapshotJob: Job? = null
+    @Volatile
+    private var syncJob: Job? = null
 
     /** Quote ids already recorded as deposits, so a re-watched flow doesn't double-log. */
     private val mintedRecorded = java.util.Collections.synchronizedSet(mutableSetOf<String>())
@@ -943,6 +945,41 @@ class ScrupleRepository(
     }
 
     /**
+     * Reconcile note states and federation metadata against every joined federation via the mint
+     * (`/v1/checkstate` + incremental `/v1/restore` + `/v1/info`), updating [snapshot].
+     *
+     * Unlike [refresh] (which only reads local wallet state), this contacts the mint so balances
+     * stay accurate when another wallet shares the same seed. Per-federation failures are logged
+     * and never crash the caller.
+     */
+    suspend fun sync() = withWalletLock {
+        if (closing.isClosing) return@withWalletLock
+        val w = wallet ?: return@withWalletLock
+        try {
+            val results = w.syncAllFederations()
+            for ((fedId, result) in results) {
+                result.onFailure { e ->
+                    Log.w(TAG, "sync failed for ${fedId.take(12)}: ${e.message}")
+                }
+            }
+            _snapshot.value = w.state.value
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "sync failed: ${e.message}")
+            runCatching { w.refresh() }.onSuccess { _snapshot.value = it }
+        }
+    }
+
+    /** Schedule a coalesced non-blocking [sync] against joined federations. */
+    fun triggerSync() {
+        if (wallet == null || closing.isClosing) return
+        val existing = syncJob
+        if (existing != null && existing.isActive) return
+        syncJob = mirrorScope.launch { sync() }
+    }
+
+    /**
      * Replay interrupted sends/mints/receives/melts and auto-mint any newly `PAID` L1 deposits
      * (including deposits confirmed while the app was closed or backgrounded).
      */
@@ -1066,10 +1103,12 @@ class ScrupleRepository(
 
     /**
      * Notify the passive deposit monitor that the app returned to the foreground.
-     * Triggers an immediate non-blocking check so deposits confirmed while away land automatically.
+     * Triggers an immediate non-blocking check so deposits confirmed while away land automatically,
+     * and schedules a coalesced federation sync so notes spent/created by other wallets reflect cleanly.
      */
     fun onAppResume() {
         pendingMonitor.onAppResume()
+        triggerSync()
     }
 
     /** Schedule a non-blocking coalesced check for pending deposits and interrupted ops. */
@@ -1081,6 +1120,8 @@ class ScrupleRepository(
 
     fun disconnect() {
         pendingMonitor.stop()
+        syncJob?.cancel()
+        syncJob = null
         snapshotJob?.cancel()
         snapshotJob = null
         wallet = null
