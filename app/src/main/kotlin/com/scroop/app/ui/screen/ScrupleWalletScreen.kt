@@ -162,6 +162,7 @@ fun ScrupleWalletScreen(
     val scrupleEnabled by viewModel.scrupleEnabled.collectAsState()
     val scrupleState by viewModel.scrupleWalletState.collectAsState()
     val snapshot by repo.snapshot.collectAsState()
+    val syncError by repo.syncError.collectAsState()
     val isCheckingPending by repo.isCheckingPending.collectAsState()
     val blockedMintQuotes by repo.blockedMintQuotes.collectAsState()
     val walletExists by repo.walletExists.collectAsState()
@@ -403,6 +404,8 @@ fun ScrupleWalletScreen(
                     pendingMeltGrains = snapshot?.totalPendingMelt?.value ?: 0L,
                     pendingMints = pendingMints,
                     blockedMintQuotes = blockedMintQuotes,
+                    syncError = syncError,
+                    onRetrySync = { scope.launch { repo.sync() } },
                     federationCount = snapshot?.federations?.size ?: 0,
                     history = history,
                     eventRepo = viewModel.eventRepo,
@@ -778,6 +781,8 @@ private fun ScrupleHomeContent(
     pendingMeltGrains: Long,
     pendingMints: List<MintQuote>,
     blockedMintQuotes: Map<String, MintClaimFailureKind>,
+    syncError: String?,
+    onRetrySync: () -> Unit,
     federationCount: Int,
     history: List<ScrupleTx>,
     eventRepo: EventRepository?,
@@ -834,6 +839,30 @@ private fun ScrupleHomeContent(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+        }
+    }
+
+    if (syncError != null) {
+        Spacer(Modifier.height(12.dp))
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = MaterialTheme.colorScheme.errorContainer,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    syncError,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                    modifier = Modifier.weight(1f)
+                )
+                TextButton(onClick = onRetrySync) {
+                    Text("Retry", color = MaterialTheme.colorScheme.onErrorContainer)
+                }
+            }
         }
     }
 
@@ -1905,6 +1934,7 @@ private fun ScrupleDepositContent(repo: ScrupleRepository) {
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboardManager.current
     val snapshot by repo.snapshot.collectAsState()
+    val syncError by repo.syncError.collectAsState()
     val isCheckingPending by repo.isCheckingPending.collectAsState()
     val blockedMintQuotes by repo.blockedMintQuotes.collectAsState()
 

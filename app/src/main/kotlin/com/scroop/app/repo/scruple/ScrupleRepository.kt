@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import com.scroop.app.R
 import com.scroop.app.repo.scruple.ScrupleRepository.Companion.DEFAULT_FEDERATION_URL
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -12,6 +13,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -139,8 +141,7 @@ class ScrupleRepository(
     private val operationGate = ScrupleOperationGate(ioDispatcher)
     private val mirrorScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var snapshotJob: Job? = null
-    @Volatile
-    private var syncJob: Job? = null
+    private val syncCoordinator = ScrupleSyncCoordinator(mirrorScope)
 
     /** Quote ids already recorded as deposits, so a re-watched flow doesn't double-log. */
     private val mintedRecorded = java.util.Collections.synchronizedSet(mutableSetOf<String>())
@@ -163,6 +164,10 @@ class ScrupleRepository(
 
     private val _lastError = MutableStateFlow<String?>(null)
     val lastError: StateFlow<String?> = _lastError.asStateFlow()
+
+    private val _syncError = MutableStateFlow<String?>(null)
+    /** Non-null when the most recent federation network sync had one or more federation failures. */
+    val syncError: StateFlow<String?> = _syncError.asStateFlow()
 
     private val _depositClaimed = MutableSharedFlow<ClaimedDeposit>(extraBufferCapacity = 16)
     /** Emitted whenever an L1 deposit is minted — either via active watch or passive recovery. */
@@ -946,37 +951,72 @@ class ScrupleRepository(
 
     /**
      * Reconcile note states and federation metadata against every joined federation via the mint
-     * (`/v1/checkstate` + incremental `/v1/restore` + `/v1/info`), updating [snapshot].
+     * (`/v1/checkstate` + incremental `/v1/restore` + `/v1/info`), updating [snapshot] and [syncError].
      *
-     * Unlike [refresh] (which only reads local wallet state), this contacts the mint so balances
-     * stay accurate when another wallet shares the same seed. Per-federation failures are logged
-     * and never crash the caller.
+     * Runs network calls on [ioDispatcher] outside [operationGate] so slow/offline federations
+     * never block close or account-switch operations, checks cancellation and wallet generation
+     * between every federation, and routes through [syncCoordinator] so all syncs share a single
+     * tracked cancellable lifecycle.
      */
-    suspend fun sync() = withWalletLock {
-        if (closing.isClosing) return@withWalletLock
-        val w = wallet ?: return@withWalletLock
-        try {
-            val results = w.syncAllFederations()
-            for ((fedId, result) in results) {
-                result.onFailure { e ->
-                    Log.w(TAG, "sync failed for ${fedId.take(12)}: ${e.message}")
-                }
-            }
-            _snapshot.value = w.state.value
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.w(TAG, "sync failed: ${e.message}")
-            runCatching { w.refresh() }.onSuccess { _snapshot.value = it }
-        }
+    suspend fun sync(): ScrupleSyncResult {
+        if (wallet == null || closing.isClosing) return ScrupleSyncResult()
+        return syncCoordinator.syncAndAwait { gen -> runSyncPass(gen) }
     }
 
-    /** Schedule a coalesced non-blocking [sync] against joined federations. */
+    /**
+     * Schedule a coalesced non-blocking [sync] against joined federations.
+     * If a sync is already active, sets a dirty rerun flag so a follow-up pass runs immediately
+     * after the active one finishes instead of dropping the trigger.
+     */
     fun triggerSync() {
         if (wallet == null || closing.isClosing) return
-        val existing = syncJob
-        if (existing != null && existing.isActive) return
-        syncJob = mirrorScope.launch { sync() }
+        syncCoordinator.trigger { gen -> runSyncPass(gen) }
+    }
+
+    private suspend fun runSyncPass(gen: Long): ScrupleSyncResult {
+        val w = wallet ?: return ScrupleSyncResult()
+        if (!syncCoordinator.isCurrent(gen) || closing.isClosing) return ScrupleSyncResult()
+
+        return withContext(ioDispatcher) {
+            currentCoroutineContext().ensureActive()
+            val fedIds = w.state.value.federations.map { it.federationId }
+            var succeeded = 0
+            val failed = LinkedHashMap<String, String>()
+
+            for (fedId in fedIds) {
+                currentCoroutineContext().ensureActive()
+                if (!syncCoordinator.isCurrent(gen) || closing.isClosing || wallet !== w) {
+                    return@withContext ScrupleSyncResult()
+                }
+                try {
+                    w.syncNoteStates(fedId)
+                    currentCoroutineContext().ensureActive()
+                    if (!syncCoordinator.isCurrent(gen) || closing.isClosing || wallet !== w) {
+                        return@withContext ScrupleSyncResult()
+                    }
+                    w.syncFederation(fedId)
+                    succeeded += 1
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    val msg = e.message?.takeIf { it.isNotBlank() } ?: "Unable to reach federation"
+                    Log.w(TAG, "sync failed for ${fedId.take(12)}: $msg")
+                    failed[fedId] = msg
+                }
+            }
+
+            currentCoroutineContext().ensureActive()
+            val result = ScrupleSyncResult(
+                succeededFederations = succeeded,
+                failedFederations = failed,
+            )
+            // Only publish snapshot & sync status if this wallet generation is still active.
+            if (syncCoordinator.isCurrent(gen) && !closing.isClosing && wallet === w) {
+                _snapshot.value = w.state.value
+                _syncError.value = result.summaryMessage()
+            }
+            result
+        }
     }
 
     /**
@@ -1120,8 +1160,7 @@ class ScrupleRepository(
 
     fun disconnect() {
         pendingMonitor.stop()
-        syncJob?.cancel()
-        syncJob = null
+        syncCoordinator.advanceGenerationAndCancel()
         snapshotJob?.cancel()
         snapshotJob = null
         wallet = null
@@ -1129,6 +1168,7 @@ class ScrupleRepository(
         blockedMintQuoteTracker.clearAll()
         _isConnected.value = false
         _isCheckingPending.value = false
+        _syncError.value = null
         _snapshot.value = null
     }
 
@@ -1145,12 +1185,15 @@ class ScrupleRepository(
         runCatching { sentTokens.clear() }.onFailure { Log.e(TAG, "Failed to clear sent tokens", it) }
     }
 
-    /** Disconnect serialized with [operationGate] so an in-flight restore cannot race and re-attach. */
-    suspend fun disconnectLocked() = withWalletLock {
-        val current = wallet
-        disconnect()
-        runCatching { current?.close() }
-        updateWalletExists()
+    /** Disconnect serialized with [operationGate] so an in-flight restore/sync cannot race and re-attach. */
+    suspend fun disconnectLocked() {
+        syncCoordinator.advanceGenerationAndCancel()?.join()
+        withWalletLock {
+            val current = wallet
+            disconnect()
+            runCatching { current?.close() }
+            updateWalletExists()
+        }
     }
 
     /**
@@ -1159,6 +1202,7 @@ class ScrupleRepository(
      */
     fun beginClosing(delete: Boolean) {
         closing.begin(delete)
+        syncCoordinator.advanceGenerationAndCancel()
         _isConnected.value = false
         updateWalletExists()
     }
@@ -1169,6 +1213,7 @@ class ScrupleRepository(
      */
     suspend fun finishClosing(delete: Boolean) {
         try {
+            syncCoordinator.advanceGenerationAndCancel()?.join()
             withWalletLock {
                 val current = wallet
                 if (delete) deleteWallet() else disconnect()
@@ -1317,16 +1362,22 @@ class ScrupleRepository(
 
     private fun attach(w: ScrupleWallet) {
         if (wallet === w && _isConnected.value) return
+        syncCoordinator.advanceGenerationAndCancel()
+        val gen = syncCoordinator.currentGeneration()
         wallet = w
         _snapshot.value = w.state.value
         // A wallet that finishes opening after it was asked to close stays unavailable.
         _isConnected.value = !closing.isClosing
         updateWalletExists()
         _lastError.value = null
+        _syncError.value = null
         // Mirror the SDK's reactive snapshot into our nullable flow.
         snapshotJob?.cancel()
         snapshotJob = mirrorScope.launch {
             w.state.collect {
+                if (!syncCoordinator.isCurrent(gen) || closing.isClosing || wallet !== w) {
+                    return@collect
+                }
                 val prev = _snapshot.value?.totalUnspent?.value
                 if (prev != it.totalUnspent.value) {
                     Log.i(TAG, "snapshot balance ${prev} -> ${it.totalUnspent.value} grains")
