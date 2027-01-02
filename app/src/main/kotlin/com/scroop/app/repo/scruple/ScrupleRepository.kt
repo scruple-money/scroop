@@ -183,9 +183,10 @@ class ScrupleRepository(
     private val pendingMonitor = ScruplePendingMonitor(
         scope = mirrorScope,
         hasActiveWork = {
-            (wallet?.state?.value ?: _snapshot.value)?.hasActivePendingWork(
-                blockedQuoteIds = blockedMintQuoteTracker.blockedIds
-            ) == true
+            consolidationTokens.hasAny() ||
+                (wallet?.state?.value ?: _snapshot.value)?.hasActivePendingWork(
+                    blockedQuoteIds = blockedMintQuoteTracker.blockedIds
+                ) == true
         },
         runCheck = { recoverPending() },
     )
@@ -197,11 +198,13 @@ class ScrupleRepository(
     val transactions: StateFlow<List<ScrupleTx>> get() = history.entries
 
     private val sentTokens = SentTokenStore(context)
+    private val consolidationTokens = ConsolidationTokenStore(context)
     private val spentNoteChecker = SpentNoteChecker()
 
     init {
         history.reload(pubkeyHex)
         sentTokens.reload(pubkeyHex)
+        consolidationTokens.reload(pubkeyHex)
         updateWalletExists()
     }
 
@@ -243,6 +246,7 @@ class ScrupleRepository(
         prefsName = pubkeyHex?.let { PREFS_BASE + it } ?: PREFS_BASE
         history.reload(pubkeyHex)
         sentTokens.reload(pubkeyHex)
+        consolidationTokens.reload(pubkeyHex)
         updateWalletExists()
     }
 
@@ -284,7 +288,7 @@ class ScrupleRepository(
                 is OpenOrCreateResult.Opened -> {
                     attach(result.wallet)
                     ensureDefaultFederation(result.wallet)
-                    if (result.wallet.state.value.hasPendingOperations) {
+                    if (result.wallet.state.value.hasPendingOperations || consolidationTokens.hasAny()) {
                         recoverPendingLocked(result.wallet)
                     }
                     null
@@ -519,6 +523,7 @@ class ScrupleRepository(
             .putBoolean("seed_backup_acked", true)
             .apply()
         history.clear(keepUnclaimedTokens = true)
+        runCatching { consolidationTokens.clear() }
 
         attach(committedWallet)
         _snapshot.value = committedSnap
@@ -919,11 +924,143 @@ class ScrupleRepository(
         }
     }
 
-    /** Withdraw eCash to a Scruple L1 Bech32m address. */
-    suspend fun melt(address: String, amount: Grains, federationId: String? = null): MeltSubmission = withWalletLock {
-        val submission = requireWallet().melt(address.trim(), amount, MeltSpeed.BATCHED, federationId = federationId)
-        history.record(ScrupleTxKind.WITHDRAW, amount.value, address.trim(), federationId)
-        submission
+    /**
+     * Refresh live fee policy and note states for [federationId]; ignores network errors so the
+     * withdraw screen can still work off the cached snapshot when offline.
+     */
+    suspend fun syncFederationBestEffort(federationId: String) = withWalletLock {
+        val w = wallet ?: return@withWalletLock
+        if (closing.isClosing) return@withWalletLock
+        try {
+            w.syncNoteStates(federationId)
+            w.syncFederation(federationId)
+            _snapshot.value = w.refresh()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "syncFederationBestEffort failed: ${e.message}")
+        }
+    }
+
+    /**
+     * Withdraw eCash to a Scruple L1 Bech32m address.
+     *
+     * When the requested payout plus the federation's batched fee reserve cannot be satisfied by a
+     * single tree's top [MAX_MELT_INPUTS] notes, migrates retired notes and consolidates the
+     * minimum number of 4-note batches first. Runs on [mirrorScope] so navigating away mid-flight
+     * does not abort an active consolidation or melt.
+     */
+    suspend fun melt(
+        address: String,
+        amount: Grains,
+        federationId: String? = null,
+        onStatus: (String) -> Unit = {},
+    ): MeltSubmission = mirrorScope.async {
+        withWalletLock {
+            val w = requireWallet()
+            val trimmedAddress = address.trim()
+            if (!ScrupleAddress.isValid(trimmedAddress, NETWORK)) {
+                throw IllegalArgumentException("Invalid Scruple L1 address")
+            }
+
+            // Reclaim any consolidation token left behind by an earlier interrupted withdrawal.
+            recoverConsolidationTokensLocked(w)
+
+            val resolvedFedId = resolveFederationIdForWithdraw(w.state.value, federationId)
+
+            onStatus("Checking wallet…")
+            w.syncNoteStates(resolvedFedId)
+            w.syncFederation(resolvedFedId)
+            val liveSnap = w.refresh()
+            _snapshot.value = liveSnap
+
+            val plan = computeWithdrawPlan(liveSnap, resolvedFedId)
+                ?: throw IllegalStateException("Federation is not joined")
+            if (amount.value < plan.minMeltGrains) {
+                throw IllegalArgumentException("Minimum withdrawal is ${formatGrains(plan.minMeltGrains)}")
+            }
+            if (plan.maxMeltGrains > 0L && amount.value > plan.maxMeltGrains) {
+                throw IllegalArgumentException("Maximum single withdrawal is ${formatGrains(plan.maxMeltGrains)}")
+            }
+            if (!plan.canWithdraw || amount.value > plan.maxPayoutGrains) {
+                throw IllegalStateException(
+                    if (plan.canWithdraw) {
+                        "Insufficient balance: max withdrawable is ${formatGrains(plan.maxPayoutGrains)} after fees"
+                    } else {
+                        "Insufficient balance for withdrawal after fees"
+                    }
+                )
+            }
+
+            val targetInput = saturatingAdd(amount.value, plan.meltFeeReserveGrains)
+            if (targetInput > plan.directMaxInputGrains) {
+                check(consolidationTokens.isReady()) {
+                    "Could not open secure storage to combine notes safely"
+                }
+                try {
+                    consolidateForMelt(
+                        targetInputGrains = targetInput,
+                        readState = {
+                            val snap = w.state.value
+                            _snapshot.value = snap
+                            consolidationStateFromSnapshot(snap, resolvedFedId)
+                        },
+                        migrateRetired = {
+                            w.migrateRetiredNotes(resolvedFedId)
+                            _snapshot.value = w.refresh()
+                        },
+                        sendForConsolidation = { sendAmount ->
+                            val receipt = w.send(Grains(sendAmount), memo = "", federationId = resolvedFedId)
+                            receipt.token
+                        },
+                        saveConsolidationToken = { key, token ->
+                            if (!consolidationTokens.save(key, token)) {
+                                Log.w(TAG, "Failed to persist consolidation token $key before receive")
+                                false
+                            } else {
+                                true
+                            }
+                        },
+                        receiveConsolidationToken = { token ->
+                            w.receive(token)
+                            _snapshot.value = w.refresh()
+                        },
+                        removeConsolidationToken = { key ->
+                            consolidationTokens.remove(listOf(key))
+                        },
+                        onStatus = onStatus,
+                    )
+                } catch (e: Exception) {
+                    if (consolidationTokens.hasAny()) notifyPendingWorkChanged()
+                    throw e
+                }
+            }
+
+            onStatus("Withdrawing…")
+            val submission = w.melt(trimmedAddress, amount, MeltSpeed.BATCHED, federationId = resolvedFedId)
+            _snapshot.value = w.state.value
+            withContext(kotlinx.coroutines.NonCancellable) {
+                history.record(ScrupleTxKind.WITHDRAW, submission.quote.amount.value, trimmedAddress, resolvedFedId)
+            }
+            submission
+        }
+    }.await()
+
+    /** Reclaim any stranded consolidation tokens while the wallet lock is held. */
+    private suspend fun recoverConsolidationTokensLocked(w: ScrupleWallet) {
+        val pending = consolidationTokens.all()
+        if (pending.isEmpty()) return
+        val recovered = recoverConsolidationTokens(
+            tokens = pending,
+            receive = { token -> w.receive(token) },
+            remove = { key -> consolidationTokens.remove(listOf(key)) },
+            onFailure = { _, e ->
+                Log.w(TAG, "Pending consolidation token recovery deferred: ${e.message}")
+            },
+        )
+        if (recovered > 0) {
+            _snapshot.value = w.refresh()
+        }
     }
 
     fun isValidL1Address(address: String): Boolean = ScrupleAddress.isValid(address.trim(), NETWORK)
@@ -958,6 +1095,9 @@ class ScrupleRepository(
         try {
             val initialSnap = w.refresh()
             _snapshot.value = initialSnap
+
+            // Reclaim any intermediate bearer token left over from an interrupted note consolidation.
+            recoverConsolidationTokensLocked(w)
 
             // Resolve pending receives for our own sent tokens individually before bulk recovery
             // so each token gets an exact 1-to-1 outcome (exact amount after any fee/tree change
@@ -1102,6 +1242,7 @@ class ScrupleRepository(
         prefs.edit().clear().apply()
         history.clear()
         runCatching { sentTokens.clear() }.onFailure { Log.e(TAG, "Failed to clear sent tokens", it) }
+        runCatching { consolidationTokens.clear() }.onFailure { Log.e(TAG, "Failed to clear consolidation tokens", it) }
     }
 
     /** Disconnect serialized with [operationGate] so an in-flight restore cannot race and re-attach. */
