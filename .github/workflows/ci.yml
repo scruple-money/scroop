@@ -7,10 +7,10 @@ on:
     branches: [main]
 
 env:
-  # Pinned scruple-mint commit for money.scruple:scruple-cash-{core,android}:0.2.0
+  # Pinned scruple-mint commit for money.scruple:scruple-cash-{core,android}:0.2.1
   # (must match scruple-sdk in gradle/libs.versions.toml).
-  SCRUPLE_SDK_VERSION: 0.2.0
-  SCRUPLE_MINT_REF: 60de6ea87e4c3ae42e68d9e229a97ffa522f3bd1
+  SCRUPLE_SDK_VERSION: 0.2.1
+  SCRUPLE_MINT_REF: c52c49916022f8c3f5cacfabd5ac544135bcc654
 
 jobs:
   build:
